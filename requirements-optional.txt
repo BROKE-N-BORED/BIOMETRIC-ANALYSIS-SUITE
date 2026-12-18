@@ -1,0 +1,5 @@
+# Optional voice pack — the app runs fully without these; they upgrade
+# transcription and voice cross-checks when installed.
+faster-whisper>=1.0
+praat-parselmouth>=0.4
+librosa>=0.10
