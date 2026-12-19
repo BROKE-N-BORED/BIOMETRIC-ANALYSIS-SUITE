@@ -1,5 +1,7 @@
 # Biometric Analysis Suite
 
+Version 1.1.1
+
 A native Linux desktop app that runs a full local biometric analysis on
 any video — any size, any length, any format ffmpeg can decode. Open a
 file (picker or drag-and-drop) or paste any URL (video sites and direct

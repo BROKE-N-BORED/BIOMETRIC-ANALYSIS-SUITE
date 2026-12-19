@@ -33,6 +33,11 @@ def add_record(record: dict) -> dict:
     rec.setdefault("id", str(int(time.time() * 1000)))
     rec.setdefault("created", time.strftime("%Y-%m-%d %H:%M"))
     hist = load_history()
+    # Reopening/re-saving the same result must not duplicate the entry
+    # (audit #13): an existing record for the same result file is
+    # refreshed in place instead of inserted again.
+    if rec.get("json_path"):
+        hist = [h for h in hist if h.get("json_path") != rec["json_path"]]
     hist.insert(0, rec)
     with open(_index_path(), "w") as f:
         json.dump(hist, f, indent=1)

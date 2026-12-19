@@ -83,3 +83,58 @@ def av_sync_for_window(mouth_series, audio_envelope, t0, t1,
                 "sync_match": bool(abs(offset_ms) <= 120 and best_corr >= 0.25),
                 "confidence": conf})
     return out
+
+
+def av_sync_global(mouth_series, audio_envelope, duration,
+                   max_lag_ms=800.0) -> dict:
+    """ONE global sync estimate for the whole clip (audit #1 fix).
+
+    v1.0.0 correlated 4-second windows of sparse, noisy mouth data and
+    reported whatever lag won the noise — it flagged unshifted footage
+    and gave identical answers for audio shifted +300 vs -500 ms. This
+    global version correlates the whole clip's log audio envelope
+    against the mouth-opening envelope, and — critically — only claims
+    a measurement when the correlation is strong enough to mean
+    something. Weak correlation -> "not measurable" (sync_match None),
+    never a MISMATCH flag built on noise.
+
+    Positive offset = audio lags the lips by that many ms.
+    """
+    out = {"sync_offset_ms": None, "sync_corr": None, "sync_match": None,
+           "confidence": 0.0, "method": "envelope-global"}
+    ms = [(t, v) for (t, v) in (mouth_series or []) if v is not None]
+    ae = [(t, v) for (t, v) in (audio_envelope or []) if v is not None]
+    if len(ms) < 20 or len(ae) < 20 or duration <= 0:
+        return out
+    hz = 25.0
+    _, m = _resample(ms, 0.0, duration, hz)
+    _, a = _resample(ae, 0.0, duration, hz)
+    a = np.log1p(a * 50.0)                      # compress dynamics
+    def smooth(x, w):
+        return np.convolve(x, np.ones(w) / w, mode="same") if w > 1 else x
+    w = max(1, int(0.10 * hz))
+    m, a = smooth(m, w), smooth(a, w)
+    if m.std() < 1e-6 or a.std() < 1e-6:
+        return out
+    m = (m - m.mean()) / m.std(); a = (a - a.mean()) / a.std()
+    max_lag = int(max_lag_ms / 1000.0 * hz)
+    best_lag, best_corr = 0, -2.0
+    for lag in range(-max_lag, max_lag + 1):
+        if lag < 0:
+            c = np.corrcoef(m[:lag], a[-lag:])[0, 1]
+        elif lag > 0:
+            c = np.corrcoef(m[lag:], a[:-lag])[0, 1]
+        else:
+            c = np.corrcoef(m, a)[0, 1]
+        if np.isfinite(c) and c > best_corr:
+            best_corr, best_lag = float(c), lag
+    # Sign: in the loop above, lag>0 compares mouth[lag:] with
+    # audio[:-lag] — i.e. the mouth signal DELAYED by lag matches the
+    # audio, so the audio LEADS by lag; audio lag = -lag.
+    offset_ms = round(-best_lag / hz * 1000.0, 1)
+    out["sync_corr"] = round(best_corr, 3)
+    out["confidence"] = round(max(0.0, min(1.0, best_corr)), 3)
+    if best_corr >= 0.25:
+        out["sync_offset_ms"] = offset_ms
+        out["sync_match"] = bool(abs(offset_ms) <= 120)
+    return out

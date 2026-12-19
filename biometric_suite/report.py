@@ -63,10 +63,21 @@ def _fmt(v, nd=2):
     return html.escape(str(v))
 
 
-def export_json(result: dict, path: str):
-    with open(path, "w") as f:
-        json.dump(result, f, indent=1, default=str)
+def _atomic_write(path: str, write_fn):
+    """Write via a temp file in the same directory + rename, so a crash
+    or a mid-write app close can never leave a corrupt file at `path`
+    (audit #2/#14)."""
+    tmp = f"{path}.tmp-{os.getpid()}"
+    write_fn(tmp)
+    os.replace(tmp, path)
     return path
+
+
+def export_json(result: dict, path: str):
+    def w(tmp):
+        with open(tmp, "w") as f:
+            json.dump(result, f, indent=1, default=str)
+    return _atomic_write(path, w)
 
 
 def keyframe_images(video_path: str, result: dict, max_frames=4):
@@ -195,9 +206,10 @@ word-exact lip transcripts impossible); the heavy visual-speech model is an opti
 on-demand download and its output would carry 15–50% word-error expectations.</p>
 <p class='dim'>{SCOPE_LINE}</p></div>
 </body></html>"""
-    with open(path, "w") as f:
-        f.write(doc)
-    return path
+    def w(tmp):
+        with open(tmp, "w") as f:
+            f.write(doc)
+    return _atomic_write(path, w)
 
 
 def export_annotated(video_path: str, out_path: str, sample_fps: float = 5.0,
@@ -208,7 +220,8 @@ def export_annotated(video_path: str, out_path: str, sample_fps: float = 5.0,
     cap = cv2.VideoCapture(video_path)
     w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)); h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     cap.release()
-    writer = cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"),
+    tmp_path = f"{out_path}.tmp-{os.getpid()}.mp4"
+    writer = cv2.VideoWriter(tmp_path, cv2.VideoWriter_fourcc(*"mp4v"),
                              sample_fps, (w, h))
     eng = face_engine.FaceEngine()
     total = max(1, int((info.duration if info else 0) * sample_fps))
@@ -223,4 +236,5 @@ def export_annotated(video_path: str, out_path: str, sample_fps: float = 5.0,
     finally:
         eng.close()
         writer.release()
+    os.replace(tmp_path, out_path)   # atomic: partial exports never land
     return out_path

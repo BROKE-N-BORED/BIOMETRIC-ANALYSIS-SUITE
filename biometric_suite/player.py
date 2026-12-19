@@ -160,6 +160,10 @@ class VideoPlayer(QWidget):
         now = time.monotonic()
         dt = now - (self._last_tick or now)
         self._last_tick = now
+        # Cap the per-tick advance (audit #6): after a stall the v1.0.0
+        # player teleported forward by the whole stall, skipping frames
+        # the user never saw. At most ~3 frame intervals per tick.
+        dt = min(dt, 3.0 * (self.timer.interval() / 1000.0))
         target = self.position + dt
         if target >= self.duration:
             self.seek(self.duration - 0.01)

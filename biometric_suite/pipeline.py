@@ -35,6 +35,10 @@ def extract_samples(path, t0, t1, sample_fps, engine=None, on_frame=None):
     with landmarks stripped (kept only in the live preview callback)."""
     eng = engine or face_engine.FaceEngine()
     own = engine is None
+    if not own:
+        # Reused engine (swarm worker): start each segment with the
+        # exact state a fresh engine would have — parity guarantee.
+        eng.reset_sequence()
     out = []
     try:
         for t, frame in video_engine.iter_sampled_frames(path, sample_fps, t0, t1):
@@ -102,19 +106,31 @@ def _text_for_segment(tr, t0, t1):
 
 
 def build_result(path, info, settings, samples, audio_res, transcript,
-                 baseline_marked=None, records=None):
+                 baseline_marked=None, records=None, precomputed_segs=None,
+                 avsync=None):
     """Aggregate samples into scored segments + overall. Deterministic:
     same samples in -> same result out (swarm/sequential parity)."""
     segs_idx = video_engine.make_segments(info.duration, settings.segment_seconds)
     ear_thr = segmod.adaptive_ear_threshold(samples)
     vwins = vitals_windows(samples, settings.sample_fps, audio_res, info.duration)
-    segs = []
-    for (i, t0, t1) in segs_idx:
-        segs.append(segmod.aggregate(
-            i, t0, t1, samples, audio_res,
-            _text_for_segment(transcript, t0, t1), settings.sample_fps,
-            ear_threshold=ear_thr,
-            vitals_override=_vitals_for_segment(vwins, t0, t1)))
+    if precomputed_segs is not None:
+        segs = sorted(precomputed_segs, key=lambda s: s["index"])
+    else:
+        segs = []
+        for (i, t0, t1) in segs_idx:
+            segs.append(segmod.aggregate(
+                i, t0, t1, samples, audio_res,
+                _text_for_segment(transcript, t0, t1), settings.sample_fps,
+                ear_threshold=ear_thr,
+                vitals_override=_vitals_for_segment(vwins, t0, t1)))
+    if avsync is not None:
+        # One global, deterministic sync measurement (SyncNet when
+        # available, else global envelope correlation) applied to every
+        # segment — replaces the per-segment envelope guesswork that
+        # flagged unshifted footage in the v1.0.0 audit (#1).
+        for s_ in segs:
+            per = (avsync.get("per_segment") or {}).get(s_["index"])
+            s_["avsync"] = per if per is not None else avsync["global"]
     weights = scoring.load_weights()
     baseline = scoring.build_baseline(segs, settings.baseline_fraction,
                                       marked=baseline_marked)
@@ -148,6 +164,7 @@ def build_result(path, info, settings, samples, audio_res, transcript,
         "video": info.describe(),
         "settings": settings.describe(),
         "engine_mode": samples[0].engine if samples else "none",
+        "faces_detected_max": max((s.faces_detected for s in samples), default=0),
         "ear_threshold": ear_thr,
         "audio": {k: getattr(audio_res, k) for k in
                   ("available", "duration", "pitch_mean", "pitch_std",
@@ -158,7 +175,8 @@ def build_result(path, info, settings, samples, audio_res, transcript,
                        "engine": transcript.engine if transcript else "none",
                        "note": transcript.note if transcript else "",
                        "segments": [{"start": s.start, "end": s.end, "text": s.text}
-                                    for s in (transcript.segments if transcript else [])]},
+                                    for s in (transcript.segments if transcript else [])],
+                       "coverage_end": getattr(transcript, "coverage_end", None)},
         "vitals_windows": vwins,
         "baseline": baseline,
         "segments": segs,
@@ -200,7 +218,15 @@ def analyze_sequential(path, on_frame=None, on_progress=None):
     samples.sort(key=lambda s: s.t)
     if on_progress:
         on_progress(1.0, "Scoring against baseline…")
-    return build_result(path, info, settings, samples, audio_res, transcript)
+    avsync = None
+    try:
+        from . import avsync_engine
+        avsync = avsync_engine.measure(path, wav if info.has_audio else None,
+                                       samples, audio_res, info.duration)
+    except Exception:
+        avsync = None
+    return build_result(path, info, settings, samples, audio_res, transcript,
+                        avsync=avsync)
 
 
 def cache_paths(cache_dir, key):

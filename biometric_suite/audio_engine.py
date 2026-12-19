@@ -52,7 +52,7 @@ def _load_wav(path):
     return x, sr
 
 
-def _pitch_ac(x, sr, fmin=60.0, fmax=400.0):
+def _pitch_ac(x, sr, fmin=50.0, fmax=800.0):
     if len(x) < int(sr * 0.02):
         return None
     corr = np.correlate(x, x, mode="full")[len(x) - 1:]
@@ -117,7 +117,7 @@ def analyze_wav(wav_path: str, words: int | None = None) -> AudioResult:
         try:
             import parselmouth
             snd = parselmouth.Sound(wav_path)
-            pt = parselmouth.praat.call(snd, "To Pitch", 0.0, 60, 400)
+            pt = parselmouth.praat.call(snd, "To Pitch", 0.0, 50, 800)
             harm = parselmouth.praat.call(snd, "To Harmonicity (cc)",
                                           0.01, 60, 0.1, 1.0)
             hnr = parselmouth.praat.call(harm, "Get mean", 0, 0)

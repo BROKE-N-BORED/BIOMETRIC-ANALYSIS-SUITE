@@ -1,5 +1,5 @@
 #!/bin/bash
-# Biometric Analysis Suite installer — run with bash (the double-click
+# Biometric Analysis Suite v1.1.1 installer — run with bash (the double-click
 # Install.desktop does this). Creates a venv, installs dependencies,
 # installs the desktop icon + menu entry, then VERIFIES the app imports
 # and starts before reporting success.
@@ -16,9 +16,22 @@ if [ ! -x ".venv/bin/python" ]; then
 fi
 echo "Installing core dependencies (this can take a few minutes)…"
 .venv/bin/pip install --upgrade pip >/dev/null
-.venv/bin/pip install -r requirements.txt
+# mediapipe requires numpy<2 — constrain EVERY install (incl. the optional
+# voice pack, whose resolver otherwise upgrades numpy and prints a pip
+# ERROR + leaves a combination mediapipe's metadata calls incompatible)
+printf 'numpy<2\n' > .pip-constraints.txt
+.venv/bin/pip install -c .pip-constraints.txt -r requirements.txt
+echo "Installing CPU-only torch for AV Sync (SyncNet)…"
+# CPU wheel index ONLY: the default PyPI torch wheel bundles CUDA
+# (~2.5 GB of downloads). The CPU-only wheel is ~190 MB and runs
+# SyncNet fine on a CPU-only machine. Failure here is OK — the app
+# falls back to envelope correlation and says "not measurable" when
+# that is too weak to trust.
+.venv/bin/pip install -c .pip-constraints.txt \
+  --index-url https://download.pytorch.org/whl/cpu "torch>=2.0" || \
+  echo "CPU torch skipped; AV Sync will use its fallback measurement."
 echo "Installing optional voice pack (transcription) — failure here is OK…"
-.venv/bin/pip install -r requirements-optional.txt || \
+.venv/bin/pip install -c .pip-constraints.txt -r requirements-optional.txt || \
   echo "Optional voice pack skipped; the app will note transcription is unavailable."
 
 # Desktop icon + menu entry (launcher resolves its own folder safely)

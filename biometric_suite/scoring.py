@@ -67,6 +67,7 @@ def build_baseline(segments: list[dict], fraction: float = 0.2,
             sd = gsd if gsd else max(abs(m) * 0.1, 1e-6)
         stats[k] = {"mean": m, "std": sd}
     return {"segment_count": len(base), "stats": stats,
+            "indices": [s["index"] for s in base],
             "source": "user-marked" if marked else "first-portion"}
 
 
@@ -96,12 +97,45 @@ def score_segments(segments: list[dict], baseline: dict, weights: dict,
     zscale = float(weights.get("z_to_signal", 22.0))
     qgate = float(weights.get("low_confidence_quality", 0.45))
     stats = baseline.get("stats", {})
+    base_idx = set(baseline.get("indices") or [])
+    by_index = {s["index"]: s for s in segments}
     for s in segments:
         raw = s.get("raw", {})
+        if s["index"] in base_idx:
+            # Leave-one-out: a baseline segment is scored against the
+            # OTHER baseline segments, never against itself. With a
+            # single baseline segment there is nothing honest to score
+            # it against — it stays unscored (audit #18: it previously
+            # read exactly 100.0 by construction).
+            others = [by_index[i] for i in base_idx if i != s["index"]]
+            if not others:
+                s["signals"] = {sig: None for _, (sig, _d) in SIGNAL_MAP.items()}
+                s["signals"]["av_mismatch"] = None
+                s["deception_signal"] = None
+                s["consistency"] = None
+                s["confidence"] = round(float(s.get("quality", 0.0)), 3)
+                s["low_confidence"] = bool(float(s.get("quality", 0.0)) < qgate)
+                s["baseline_segment"] = True
+                continue
+            loo = {}
+            for k in stats:
+                m, sd = _series_stats([o["raw"].get(k) for o in others])
+                if m is None:
+                    vals = [o["raw"].get(k) for o in others if o["raw"].get(k) is not None]
+                    if vals:
+                        m = float(np.mean(vals))
+                if m is None:
+                    continue
+                if sd is None:
+                    sd = stats[k]["std"]
+                loo[k] = {"mean": m, "std": sd}
+            seg_stats = loo
+        else:
+            seg_stats = stats
         quality = float(s.get("quality", 0.0))
         sig_scores = {}
         for raw_key, (sig, _dir) in SIGNAL_MAP.items():
-            val, base = raw.get(raw_key), stats.get(raw_key)
+            val, base = raw.get(raw_key), seg_stats.get(raw_key)
             if val is None or base is None:
                 sig_scores[sig] = None          # not measurable
                 continue

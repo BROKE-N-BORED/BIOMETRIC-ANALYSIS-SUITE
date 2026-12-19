@@ -3,6 +3,6 @@ Type=Application
 Name=Install Biometric Analysis Suite
 Comment=Double-click to install (no terminal needed)
 Exec=python3 -c "import os,subprocess,sys; d=os.path.dirname(os.path.abspath(sys.argv[1])) if len(sys.argv)>1 and sys.argv[1] else os.getcwd(); subprocess.call(['bash', os.path.join(d, 'install.sh')])" %k
-Terminal=true
+Terminal=false
 Icon=system-software-install
 Categories=System;

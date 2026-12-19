@@ -21,10 +21,13 @@ panel when a run completes.
 4. Blink rate + eye-aspect ratio, brow and mouth movement (micro-movement proxies).
 5. Voice — audio extracted with ffmpeg; pitch mean/variance, jitter/shimmer
    proxies (autocorrelation pitch track, pure NumPy; librosa used if present),
-   speech rate, pause pattern, voice-stress score.
+   speech rate, pause pattern. Acoustic measurements only — stress is
+   NOT scored from voice (voice-stress analysis measured at chance in
+   controlled studies; see the research rules below).
 6. Transcript — faster-whisper (tiny/base auto-picked for 8 GB) when
    installed; a clear fallback message in the report when it is not.
-   Per-segment (sentence / time-window) consistency + deception-signal scores.
+   Per-segment (sentence / time-window) consistency + baseline-deviation
+   scores (deviation from this person's own baseline — never a lie score).
 
 ## Scoring
 Per-signal scores plus overall Consistency %, Deception-signal %, and

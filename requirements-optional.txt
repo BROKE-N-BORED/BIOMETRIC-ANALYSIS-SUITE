@@ -1,5 +1,16 @@
+# numpy<2: mediapipe requires it; the voice pack must not upgrade it
+numpy<2
 # Optional voice pack — the app runs fully without these; they upgrade
 # transcription and voice cross-checks when installed.
 faster-whisper>=1.0
 praat-parselmouth>=0.4
 librosa>=0.10
+# AV Sync pack — SyncNet (learned audio/visual sync measurement).
+# Without these the app falls back to global envelope correlation and
+# says "not measurable" when that is too weak to trust.
+# NOTE: torch is NOT listed here on purpose — install.sh installs the
+# CPU-only torch wheel from https://download.pytorch.org/whl/cpu in a
+# dedicated step. The default PyPI torch wheel bundles CUDA (~2.5 GB);
+# the CPU wheel is ~190 MB and is all SyncNet needs.
+scipy>=1.11
+python_speech_features>=0.6

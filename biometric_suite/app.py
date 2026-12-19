@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import os
 import threading
+import time
 
 import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
@@ -20,7 +21,7 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QApplication, QFileDialog, QHBoxLayout, QLabel,
                                QLineEdit, QListWidget, QListWidgetItem,
                                QMainWindow, QProgressBar, QPushButton,
-                               QSplitter, QTableWidget, QTableWidgetItem,
+                               QHeaderView, QSplitter, QTableWidget, QTableWidgetItem,
                                QTabWidget, QTextEdit, QVBoxLayout, QWidget)
 
 from . import (downloader, face_engine, history, pipeline, report, segments,
@@ -83,6 +84,12 @@ class ChartWidget(QWidget):
         vals = [v for _, _, vs, _ in self.series for v in vs if v is not None]
         if vals:
             lo, hi = min(vals), max(vals)
+            p.setPen(QPen(QColor("#7d8aa5"), 1))
+            p.drawText(2, self.height() - 2, f"{lo:.3g}")
+            p.drawText(2, 10, f"{hi:.3g}")
+            if self.duration > 0:
+                p.drawText(self.width() - 44, self.height() - 2,
+                           f"{self.duration:.0f}s")
             if hi - lo < 1e-9:
                 hi = lo + 1
             for label, ts, vs, color in self.series:
@@ -138,6 +145,7 @@ class DomainTab(QWidget):
         self.chart.seek_requested.connect(self.seek_requested)
         self.table = QTableWidget(0, len(columns))
         self.table.setHorizontalHeaderLabels(columns)
+        self.table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.table.cellClicked.connect(self._clicked)
         lay = QVBoxLayout(self)
         lay.addWidget(self.summary)
@@ -161,7 +169,13 @@ class DomainTab(QWidget):
         self._starts = [s["start"] for s in segs]
         for i, s in enumerate(segs):
             for j, val in enumerate(self.row_builder(s)):
-                item = QTableWidgetItem(fmt(val, 3) if isinstance(val, float) else str(val))
+                if val is None:
+                    txt = "not measurable"
+                elif isinstance(val, float):
+                    txt = fmt(val, 3)
+                else:
+                    txt = str(val)
+                item = QTableWidgetItem(txt)
                 if s.get("low_confidence"):
                     item.setForeground(QColor("#64748b"))
                 self.table.setItem(i, j, item)
@@ -195,6 +209,83 @@ class AnalysisThread(QThread):
     def stop(self):
         if self.coordinator:
             self.coordinator.emergency_stop()
+
+
+class ExportVideoThread(QThread):
+    done = Signal(str)
+    failed = Signal(str)
+
+    def __init__(self, video_path, out_path, sample_fps):
+        super().__init__()
+        self.video_path, self.out_path = video_path, out_path
+        self.sample_fps = sample_fps
+
+    def run(self):
+        try:
+            report.export_annotated(self.video_path, self.out_path,
+                                    self.sample_fps)
+            self.done.emit(self.out_path)
+        except Exception as exc:
+            self.failed.emit(str(exc))
+
+
+class LiveTracker(QThread):
+    """Live face tracking OFF the GUI thread (audit #6: v1.0.0 tracked on
+    the GUI thread and dragged playback to 0.69x). The GUI submits the
+    newest frame only when the worker is free — frames are dropped, the
+    player never waits."""
+    result = Signal(object)   # (t, annotated_frame, sample)
+
+    def __init__(self):
+        super().__init__()
+        self._pending = None
+        self._cond = threading.Condition()
+        self._stop = False
+
+    def submit(self, t, frame):
+        with self._cond:
+            if self._pending is not None:
+                return False
+            self._pending = (t, frame)
+            self._cond.notify()
+            return True
+
+    def stop(self):
+        with self._cond:
+            self._stop = True
+            self._cond.notify()
+        self.wait(5000)
+
+    def run(self):
+        eng = face_engine.FaceEngine()
+        try:
+            while True:
+                with self._cond:
+                    while self._pending is None and not self._stop:
+                        self._cond.wait(0.25)
+                    if self._stop:
+                        return
+                    t, frame = self._pending
+                    self._pending = None
+                try:
+                    import cv2
+                    small = frame
+                    if frame.shape[1] > 640:
+                        r = 640 / frame.shape[1]
+                        small = cv2.resize(frame, (640, int(frame.shape[0] * r)))
+                    sm = eng.process(small, t)
+                    annotated = None
+                    if sm.landmarks:
+                        scale = frame.shape[1] / small.shape[1]
+                        big = face_engine.FrameSample(t=t)
+                        big.landmarks = [(x * scale, y * scale) for (x, y) in sm.landmarks]
+                        big.engine = sm.engine
+                        annotated = face_engine.draw_mesh(frame, big)
+                    self.result.emit((t, annotated, sm))
+                except Exception:
+                    pass
+        finally:
+            eng.close()
 
 
 class DownloadThread(QThread):
@@ -231,6 +322,12 @@ class MainWindow(QMainWindow):
         self.baseline_mark = [None, None]
         self._live_engine = None
         self._live_last_t = -1.0
+        self._live_tracker = LiveTracker()
+        self._live_tracker.result.connect(self._on_live_result)
+        self._live_tracker.start()
+        self._export_thread = None
+        self._run_started = None
+        self._closing = False
         self._build_ui()
 
     # -- UI construction -----------------------------------------------------
@@ -399,7 +496,9 @@ class MainWindow(QMainWindow):
         self.transcript_list.itemClicked.connect(
             lambda it: self.player.seek(it.data(Qt.UserRole) or 0.0))
         lay.addWidget(QLabel("Transcript / claim timeline — click a line to seek. "
-                             "Segments are also the scoring units."))
+                             "Segments are also the scoring units. The FIRST "
+                             "transcription downloads the speech model once "
+                             "(needs network); after that it runs offline."))
         lay.addWidget(self.transcript_list)
         self.tabs.addTab(w, "Transcript / Timeline")
 
@@ -521,36 +620,37 @@ class MainWindow(QMainWindow):
 
     # -- live readout -------------------------------------------------------------
     def _live_sample(self, t):
-        """Lightweight live tracker on the displayed frame (GUI thread,
-        adaptive: skips frames when behind so playback never blocks)."""
+        """Submit the displayed frame to the background live tracker.
+        Playback is never blocked: if the tracker is busy the frame is
+        simply skipped (audit #6)."""
         frame = self.player.frame
-        if frame is None or abs(t - self._live_last_t) < 0.12:
+        if frame is None or abs(t - self._live_last_t) < 0.08:
             return
-        self._live_last_t = t
-        try:
-            if self._live_engine is None:
-                self._live_engine = face_engine.FaceEngine()
-            import cv2
-            small = frame
-            if frame.shape[1] > 640:
-                r = 640 / frame.shape[1]
-                small = cv2.resize(frame, (640, int(frame.shape[0] * r)))
-            s = self._live_engine.process(small, t)
-            if s.landmarks:
-                scale = frame.shape[1] / small.shape[1]
-                big = face_engine.FrameSample(t=t)
-                big.landmarks = [(x * scale, y * scale) for (x, y) in s.landmarks]
-                big.engine = s.engine
-                self.player.show_annotated(face_engine.draw_mesh(frame, big))
-            self.mesh_label.setText(
-                f"Face Mesh: {s.engine} · quality {s.quality:.2f} · EAR {fmt(s.ear, 3)}")
-            if s.gaze:
-                self.iris_label.setText(
-                    f"Dual Iris / Gaze: x {s.gaze[0]:+.2f}, y {s.gaze[1]:+.2f} (coarse) · "
-                    f"pupil/iris ratio {fmt(s.iris_ratio, 3)}")
+        if self._live_tracker.submit(t, frame.copy()):
+            self._live_last_t = t
+
+    def _on_live_result(self, payload):
+        t, annotated, s = payload
+        if annotated is not None:
+            self.player.show_annotated(annotated)
+        if s is None or s.landmarks is None or s.engine == "none":
+            # Face lost: CLEAR the readouts — v1.0.0 left the last gaze /
+            # iris values frozen on screen as if they were live (#6).
+            self.mesh_label.setText("Face Mesh: none · quality 0.00")
+            self.iris_label.setText("Dual Iris / Gaze: not measurable (no face in frame)")
             self._update_live_signals(s)
-        except Exception:
-            pass
+            return
+        faces = f" · {s.faces_detected} faces in frame — largest (primary) tracked" \
+            if getattr(s, "faces_detected", 0) > 1 else ""
+        self.mesh_label.setText(
+            f"Face Mesh: {s.engine} · quality {s.quality:.2f} · EAR {fmt(s.ear, 3)}{faces}")
+        if s.gaze:
+            self.iris_label.setText(
+                f"Dual Iris / Gaze: x {s.gaze[0]:+.2f}, y {s.gaze[1]:+.2f} (coarse) · "
+                f"pupil/iris ratio {fmt(s.iris_ratio, 3)}")
+        else:
+            self.iris_label.setText("Dual Iris / Gaze: not measurable on this frame")
+        self._update_live_signals(s)
 
     def _update_live_signals(self, s):
         seg = self._segment_at(s.t)
@@ -595,7 +695,11 @@ class MainWindow(QMainWindow):
             self.status.setText("Analysis already running — see the Swarm tab.")
             return
         key = pipeline.video_key(self.video_path)
-        cache_dir = os.path.join(history.data_dir(), "cache", key)
+        # Cache is versioned: segment samples cached by an older build
+        # must never be silently reused by a newer one (v1.0 caches lack
+        # the face boxes AV Sync needs and carry pre-fix measurements).
+        from . import __version__ as _ver
+        cache_dir = os.path.join(history.data_dir(), "cache", f"{key}-v{_ver}")
         os.makedirs(cache_dir, exist_ok=True)
         self.thread = AnalysisThread(self.video_path, cache_dir,
                                      priority=self.player.position,
@@ -614,9 +718,19 @@ class MainWindow(QMainWindow):
             self.status.setText("Emergency Stop: no new segment work will start; finished work is kept.")
 
     def _on_swarm_event(self, kind, kw):
+        if kind == "record":
+            rec = kw["record"]
+            pid = f" · pid {rec['pid']}" if rec.get("pid") else ""
+            self.swarm_records.addItem(
+                f"{rec['lead']} · seg {rec['segment']} · {rec['status']} · {rec['detail']}{pid}")
+            self.swarm_records.scrollToBottom()
+            return
         if kind == "plan":
+            self._run_started = time.time()
+            w = kw["workers"]
             self.swarm_label.setText(
-                f"Coordinator → {len(kw['leads'])} leads → {kw['workers']} workers "
+                f"Coordinator → {len(kw['leads'])} leads → {w} worker"
+                f"{'s' if w != 1 else ''} "
                 f"(sized from measured CPU/RAM) · {kw['segments']} segments")
             for lead in kw["leads"]:
                 self.swarm_workers.addItem(f"{lead} — lead ready")
@@ -627,11 +741,16 @@ class MainWindow(QMainWindow):
         elif kind == "progress":
             self.swarm_bar.setValue(int(kw["fraction"] * 100))
             self.scan_bar.setValue(int(kw["fraction"] * 100))
+            eta = ""
+            if self._run_started and kw["done"]:
+                el = time.time() - self._run_started
+                rem = el / kw["done"] * (kw["total"] - kw["done"])
+                eta = f" · elapsed {el:.0f}s · ~{rem:.0f}s remaining"
             self.scan_label.setText(
                 f"Background scanning: {kw['done']}/{kw['total']} segments "
-                f"({int(kw['fraction'] * 100)}%)")
+                f"({int(kw['fraction'] * 100)}%){eta}")
 
-    def _on_result(self, result):
+    def _on_result(self, result, save=True):
         self.result = result
         ov = result["overall"]
         ci = ov.get("consistency_ci95")
@@ -652,7 +771,9 @@ class MainWindow(QMainWindow):
             f"Scanning complete: {ov.get('scored_segments')}/{ov.get('total_segments')} "
             "segments scored (low-confidence segments excluded)")
         summaries = {
-            "Face Capture": lambda r: f"Engine: {r['engine_mode']} · adaptive EAR threshold {fmt(r.get('ear_threshold'), 3)}",
+            "Face Capture": lambda r: (f"Engine: {r['engine_mode']} · adaptive EAR threshold {fmt(r.get('ear_threshold'), 3)}"
+                                       + (f" · {r['faces_detected_max']} faces detected in some frames — the largest (primary) face is tracked"
+                                          if r.get("faces_detected_max", 0) > 1 else "")),
             "Eyes": lambda r: "Blink = per-person adaptive EAR threshold; pupil/iris is ratio-only and gated; gaze is coarse.",
             "Mouth": lambda r: "Mouth movement measurements (geometry), pose-gated.",
             "Lip Reading": lambda r: "Viseme layer (no word transcript is faked); heavy visual-speech model is an optional download.",
@@ -688,9 +809,13 @@ class MainWindow(QMainWindow):
              ("source", "seconds", "adequate")},
              "audio": result["audio"], "engine": result["engine_mode"]},
             indent=1, default=str))
-        for rec in result.get("records", []):
-            self.swarm_records.addItem(
-                f"{rec['lead']} · seg {rec['segment']} · {rec['status']} · {rec['detail']}")
+        if self.swarm_records.count() == 0:
+            for rec in result.get("records", []):
+                self.swarm_records.addItem(
+                    f"{rec['lead']} · seg {rec['segment']} · {rec['status']} · {rec['detail']}")
+        if not save:
+            self.status.setText("History entry reopened (not re-saved).")
+            return
         # persist + history
         rep_dir = os.path.join(history.data_dir(), "reports")
         stamp = str(int(self.player.position * 0 + __import__('time').time()))
@@ -722,14 +847,15 @@ class MainWindow(QMainWindow):
         else:
             p, _ = QFileDialog.getSaveFileName(self, "Export annotated video", "annotated.mp4", "Video (*.mp4)")
             if p:
+                from .settings_auto import auto_settings
+                st = auto_settings(self.info.duration if self.info else 60)
                 self.status.setText("Exporting annotated video…")
-                threading.Thread(target=self._export_video_worker, args=(p,),
-                                 daemon=True).start()
-
-    def _export_video_worker(self, p):
-        from .settings_auto import auto_settings
-        st = auto_settings(self.info.duration if self.info else 60)
-        report.export_annotated(self.video_path, p, st.sample_fps)
+                self._export_thread = ExportVideoThread(self.video_path, p, st.sample_fps)
+                self._export_thread.done.connect(
+                    lambda path: self.status.setText(f"Annotated video written to {path}"))
+                self._export_thread.failed.connect(
+                    lambda e: self.status.setText(f"Annotated video export failed: {e}"))
+                self._export_thread.start()
 
     # -- history ------------------------------------------------------------------------
     def refresh_history(self):
@@ -749,8 +875,32 @@ class MainWindow(QMainWindow):
                 if res:
                     if rec.get("video") and os.path.exists(rec["video"]):
                         self.load_video(rec["video"])
-                    self._on_result(res)
+                    self._on_result(res, save=False)
                 return
+
+
+    def closeEvent(self, ev):
+        """Clean shutdown (audit #2): stop the swarm (its pool processes
+        are terminated by the coordinator), wait for threads to finish,
+        then close. Never let Qt destroy a running QThread."""
+        self._closing = True
+        try:
+            self.player.set_playing(False)
+        except Exception:
+            pass
+        if self.thread is not None and self.thread.isRunning():
+            self.thread.stop()
+            self.thread.wait(20000)
+        if self.dl_thread is not None and self.dl_thread.isRunning():
+            self.dl_thread.wait(5000)
+        if self._export_thread is not None and self._export_thread.isRunning():
+            self._export_thread.wait(10000)
+        try:
+            self._live_tracker.stop()
+            self._live_tracker.wait(3000)
+        except Exception:
+            pass
+        super().closeEvent(ev)
 
 
 def main():

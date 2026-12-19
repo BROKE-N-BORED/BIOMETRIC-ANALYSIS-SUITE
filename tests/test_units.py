@@ -28,7 +28,9 @@ def test_scoring_reconciles():
     segs[4]["raw"]["pitch_std"] = 60.0
     segs[4]["raw"]["pause_s"] = 2.5
     w = scoring.load_weights()
-    base = scoring.build_baseline(segs, 0.2)
+    # >=2 baseline segments so each is scored leave-one-out (audit #18:
+    # a lone baseline segment is never scored against itself).
+    base = scoring.build_baseline(segs, 0.4)
     scored = scoring.score_segments(segs, base, w, {})
     ov = scoring.overall(scored)
     assert ov["scored_segments"] == 5
@@ -45,7 +47,8 @@ def test_low_confidence_excluded_not_scored():
     segs = [_seg(i, dict(BASE_RAW)) for i in range(4)]
     segs[3]["quality"] = 0.1
     w = scoring.load_weights()
-    base = scoring.build_baseline(segs, 0.25)
+    # 2 baseline segments (leave-one-out keeps both scorable, audit #18)
+    base = scoring.build_baseline(segs, 0.5)
     scored = scoring.score_segments(segs, base, w, {})
     assert scored[3]["low_confidence"] is True
     assert scored[3]["consistency"] is None

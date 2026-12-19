@@ -3,7 +3,10 @@
 Order: yt-dlp (1000+ sites: video sites, social, direct files) -> direct
 HTTP download fallback for unknown sites that serve a video file. The
 result is verified by content (ffprobe finds a video stream), never by
-extension. Progress is reported through a callback as (fraction|None, text).
+extension or by a download that merely succeeded — a web page saved by
+the fallback is a failure, not a video. Progress is reported through a
+callback as (fraction|None, text). All failures raise RuntimeError with
+ONE plain-language sentence a non-technical user can act on.
 """
 from __future__ import annotations
 
@@ -12,6 +15,12 @@ import re
 import urllib.request
 
 _URL_RE = re.compile(r"^https?://", re.I)
+
+PLAIN_FAIL = ("Couldn't get a video from that link — check the link and "
+              "your connection, then try again.")
+PLAIN_NOT_VIDEO = ("That link didn't give a video file — it returned a "
+                   "web page instead. Try the page's own download or "
+                   "share link.")
 
 
 def is_url(text: str) -> bool:
@@ -25,21 +34,57 @@ def classify_url(url: str) -> str:
     return "site"
 
 
-def download(url: str, dest_dir: str, progress=None) -> str:
-    """Download `url` into dest_dir; return the local file path.
-    Raises RuntimeError with a plain message on failure."""
-    os.makedirs(dest_dir, exist_ok=True)
+def _is_video_file(path: str) -> bool:
+    """Content verification: ffprobe must find a video stream."""
     try:
-        return _download_ytdlp(url, dest_dir, progress)
-    except Exception as first_err:
-        try:
-            return _download_direct(url, dest_dir, progress)
-        except Exception:
-            raise RuntimeError(f"Download failed: {first_err}")
+        from . import video_engine
+        return os.path.exists(path) and video_engine.probe(path) is not None
+    except Exception:
+        return False
+
+
+def _looks_like_html(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(512).lstrip().lower()
+        return head.startswith(b"<!doctype") or head.startswith(b"<html")
+    except Exception:
+        return False
+
+
+def download(url: str, dest_dir: str, progress=None) -> str:
+    """Download `url` into dest_dir; return the local file path of a
+    VERIFIED video file. Raises RuntimeError with a plain message."""
+    os.makedirs(dest_dir, exist_ok=True)
+    saw_html = False
+    # Route 1: yt-dlp
+    try:
+        path = _download_ytdlp(url, dest_dir, progress)
+        if _is_video_file(path):
+            return path
+        saw_html = saw_html or _looks_like_html(path)
+    except RuntimeError as e:
+        saw_html = saw_html or str(e) == PLAIN_NOT_VIDEO
+    except Exception:
+        pass
+    # Route 2: direct HTTP download
+    try:
+        path = _download_direct(url, dest_dir, progress)
+        if _is_video_file(path):
+            return path
+        saw_html = saw_html or _looks_like_html(path)
+    except RuntimeError as e:
+        saw_html = saw_html or str(e) == PLAIN_NOT_VIDEO
+    except Exception:
+        pass
+    raise RuntimeError(PLAIN_NOT_VIDEO if saw_html else PLAIN_FAIL)
 
 
 def _download_ytdlp(url, dest_dir, progress):
     import yt_dlp
+
+    class _Quiet(yt_dlp.postprocessor.common.PostProcessor):
+        pass
 
     def hook(d):
         if progress is None:
@@ -60,7 +105,7 @@ def _download_ytdlp(url, dest_dir, progress):
     if not os.path.exists(path):
         files = [os.path.join(dest_dir, f) for f in os.listdir(dest_dir)]
         if not files:
-            raise RuntimeError("yt-dlp produced no file")
+            raise RuntimeError(PLAIN_FAIL)
         path = max(files, key=os.path.getmtime)
     return path
 
@@ -70,12 +115,22 @@ def _download_direct(url, dest_dir, progress):
     name = re.sub(r"[^A-Za-z0-9._-]", "_", url.split("/")[-1].split("?")[0]) or "video.bin"
     path = os.path.join(dest_dir, name)
     with urllib.request.urlopen(req, timeout=120) as r, open(path, "wb") as f:
+        ctype = (r.headers.get("Content-Type") or "").lower()
         total = int(r.headers.get("Content-Length") or 0)
         done = 0
+        first = True
         while True:
             chunk = r.read(1 << 20)
             if not chunk:
                 break
+            if first and b"<html" in chunk[:512].lower():
+                f.close()
+                try:
+                    os.remove(path)
+                except OSError:
+                    pass
+                raise RuntimeError(PLAIN_NOT_VIDEO)
+            first = False
             f.write(chunk)
             done += len(chunk)
             if progress:

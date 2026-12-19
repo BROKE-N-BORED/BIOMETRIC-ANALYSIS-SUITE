@@ -81,6 +81,9 @@ class FrameSample:
     face_w_px: float = 0.0               # face width in px (size gates)
     blendshapes: dict | None = None      # MediaPipe 52 blendshapes (Tasks API)
     torso_visible: bool = False
+    faces_detected: int = 0   # faces present in frame (primary is tracked)
+    face_box: tuple | None = None  # (x0, y0, x1, y1) px of the tracked face;
+    # kept when landmarks are stripped — AV Sync crops from these boxes
 
 
 class FaceEngine:
@@ -112,7 +115,7 @@ class FaceEngine:
                 from mediapipe.tasks.python import vision
                 opts = vision.FaceLandmarkerOptions(
                     base_options=mp_tasks.BaseOptions(model_asset_path=model_path),
-                    running_mode=vision.RunningMode.IMAGE, num_faces=1,
+                    running_mode=vision.RunningMode.IMAGE, num_faces=2,
                     output_face_blendshapes=True,
                     output_facial_transformation_matrixes=True)
                 self._landmarker = vision.FaceLandmarker.create_from_options(opts)
@@ -130,7 +133,7 @@ class FaceEngine:
                 # deterministic (swarm == sequential, frame for frame) and
                 # detects faces that tracking mode misses on hard frames.
                 self._mp = mp.solutions.face_mesh.FaceMesh(
-                    static_image_mode=True, max_num_faces=1,
+                    static_image_mode=True, max_num_faces=2,
                     refine_landmarks=True, min_detection_confidence=0.5)
                 if self._landmarker is None:
                     self.mode = "mediapipe"
@@ -142,6 +145,22 @@ class FaceEngine:
         self._eyes = cv2.CascadeClassifier(
             cv2.data.haarcascades + "haarcascade_eye.xml")
         self._prev_gray = None
+        self._good_crop = None   # (crop_index, variant_index) that last found a face
+
+    def reset_sequence(self):
+        """Clear per-sequence state (previous frame, last good crop).
+
+        A worker process reuses one engine across segments; the
+        sequential path builds a fresh engine per segment. Without this
+        reset, the first frame of a segment in a reused engine is
+        compared against the previous segment's last frame (body
+        motion) and crop retries start from a stale crop — swarm and
+        sequential samples diverged by small amounts and segment scores
+        differed by ~1 point (parity break found in the v1.1 re-audit).
+        Resetting makes a reused engine behave exactly like a fresh
+        one, so swarm == sequential, frame for frame."""
+        self._prev_gray = None
+        self._good_crop = None
 
     def close(self):
         for obj in (self._landmarker, self._mp):
@@ -157,6 +176,12 @@ class FaceEngine:
         gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
         s.brightness = float(gray.mean()) / 255.0
         s.sharpness = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+        # Fast path (audit #7): a (near-)uniform frame — black screen,
+        # blank slide, fade — cannot contain a measurable face. Skip the
+        # whole detector cascade instead of burning seconds per frame.
+        if float(gray.std()) < 1.5:
+            self._prev_gray = gray
+            return s
         # Mesh engines first (full frame, then crops): a weak Haar box must
         # never block a real 478-point mesh found in a crop.
         mesh = [p for p in self._processors() if p is not None][:2] \
@@ -176,6 +201,26 @@ class FaceEngine:
             self._process_cv(frame_bgr, gray, s)
         if s.landmarks is None:
             self._retry_crops(frame_bgr, s, mesh_only=False)
+        if s.landmarks:
+            xs = [p[0] for p in s.landmarks]; ys = [p[1] for p in s.landmarks]
+            s.face_box = (min(xs), min(ys), max(xs), max(ys))
+            # Second-face check (audit minor): when the tracked face is
+            # SMALL in frame (screen recordings, panels, picture-in-
+            # picture), the mesh detectors can find one face and stop —
+            # a second face elsewhere in frame went uncounted and the
+            # UI implied there was only one. A full-frame cascade pass
+            # counts what's actually there; the count is the max of
+            # both. Large faces fill the frame, where the mesh count
+            # already sees everything present.
+            try:
+                fw = s.face_box[2] - s.face_box[0]
+                if fw < 0.30 * frame_bgr.shape[1] and not self._face.empty():
+                    found = self._face.detectMultiScale(
+                        gray, 1.05, 4, minSize=(30, 30))
+                    if len(found) > s.faces_detected:
+                        s.faces_detected = int(len(found))
+            except Exception:
+                pass
         s.body_motion = self._body_motion(gray, s)
         self._prev_gray = gray
         return s
@@ -203,7 +248,11 @@ class FaceEngine:
                 crops.append((int(w * fx), int(h * fy),
                               int(w * min(1.0, fx + 0.65)), int(h * min(1.0, fy + 0.65))))
         crops.append((int(w * 0.2), int(h * 0.2), int(w * 0.8), int(h * 0.8)))
-        for (x0, y0, x1, y1) in crops:
+        order = list(range(len(crops)))
+        if self._good_crop is not None and self._good_crop[0] in order:
+            order.remove(self._good_crop[0]); order.insert(0, self._good_crop[0])
+        for ci in order:
+            (x0, y0, x1, y1) = crops[ci]
             sub = frame[y0:y1, x0:x1]
             if sub.shape[0] < 80 or sub.shape[1] < 80:
                 continue
@@ -212,6 +261,10 @@ class FaceEngine:
                             interpolation=cv2.INTER_CUBIC)
             variants.append((up, 2.0))
             s2 = None
+            if self._good_crop is not None and self._good_crop[0] == ci:
+                vi = self._good_crop[1]
+                if 0 <= vi < len(variants):
+                    variants = [variants[vi]] + [v for j, v in enumerate(variants) if j != vi]
             for variant, scale in variants:
                 cand = FrameSample(t=s.t)
                 cand.brightness, cand.sharpness = s.brightness, s.sharpness
@@ -228,6 +281,7 @@ class FaceEngine:
                     if cand.landmarks is not None:
                         break
                 if cand.landmarks is not None:
+                    self._good_crop = (ci, 0 if scale == 1.0 else 1)
                     if scale != 1.0:
                         cand.landmarks = [(px / scale, py / scale)
                                           for (px, py) in cand.landmarks]
@@ -236,7 +290,7 @@ class FaceEngine:
                     break
             if s2 is not None and s2.landmarks:
                 s2.landmarks = [(px + x0, py + y0) for (px, py) in s2.landmarks]
-                keep = ("landmarks", "engine", "ear", "blink", "gaze",
+                keep = ("landmarks", "engine", "ear", "blink", "gaze", "faces_detected",
                         "iris_ratio", "mouth_open", "mouth_width", "mouth_asym",
                         "jaw_drop", "lip_press", "brow_raise", "brow_lower",
                         "cheek_raise", "lip_corner_pull", "skin_rgb",
@@ -272,7 +326,11 @@ class FaceEngine:
         res = self._landmarker.detect(mp_image)
         if not res.face_landmarks:
             return
-        lm = res.face_landmarks[0]
+        s.faces_detected = len(res.face_landmarks)
+        fi = max(range(len(res.face_landmarks)),
+                 key=lambda i: abs(res.face_landmarks[i][234].x
+                                   - res.face_landmarks[i][454].x))
+        lm = res.face_landmarks[fi]
         pts = [(p.x * w, p.y * h) for p in lm]
         s.landmarks = pts
         s.engine = "landmarker"
@@ -309,10 +367,10 @@ class FaceEngine:
         if res.face_blendshapes:
             s.blendshapes = {
                 c.category_name: round(float(c.score), 4)
-                for c in res.face_blendshapes[0]
+                for c in res.face_blendshapes[fi]
                 if c.category_name not in self.UNRELIABLE_BLENDSHAPES}
         if res.facial_transformation_matrixes:
-            m = np.array(res.facial_transformation_matrixes[0], dtype=np.float64)
+            m = np.array(res.facial_transformation_matrixes[fi], dtype=np.float64)
             try:
                 angles, *_ = cv2.RQDecomp3x3(m[:3, :3])
                 s.pitch, s.yaw, s.roll = (float(a) for a in angles)
@@ -331,7 +389,9 @@ class FaceEngine:
         res = self._mp.process(rgb)
         if not res.multi_face_landmarks:
             return
-        lm = res.multi_face_landmarks[0].landmark
+        s.faces_detected = len(res.multi_face_landmarks)
+        lm = max(res.multi_face_landmarks,
+                 key=lambda f: abs(f.landmark[234].x - f.landmark[454].x)).landmark
         pts = [(p.x * w, p.y * h) for p in lm]
         s.landmarks = pts
         s.engine = "mediapipe"
@@ -420,6 +480,7 @@ class FaceEngine:
         faces = self._face.detectMultiScale(gray, 1.1, 5, minSize=(60, 60))
         if len(faces) == 0:
             return
+        s.faces_detected = int(len(faces))
         x, y, fw, fh = max(faces, key=lambda f: f[2] * f[3])
         roi = gray[y:y + fh, x:x + fw]
         eyes = self._eyes.detectMultiScale(roi, 1.1, 4, minSize=(12, 12))
